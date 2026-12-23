@@ -11,7 +11,10 @@
 // whose Done channel is nil behaves like the corresponding plain lock method.
 // Cancellation racing acquisition can result in either successful ownership or
 // cancellation. If a cancelled waiter has received a handoff, cleanup passes or
-// releases that ownership before returning an error.
+// releases that ownership before returning an error. If a custom context
+// signals Done while Err still returns nil, a waiter that observes the signal
+// returns context.Canceled. Context methods run outside accounting guards
+// and only while the caller has no ownership or queue entry.
 //
 // Mutex has one fairness policy for plain and context callers. Normal mode
 // permits barging. A waiter that loses after a wake rejoins at the queue head.
@@ -44,12 +47,19 @@
 // panic is recovered, the lock's state is undefined; discard the lock. A lock
 // need not be released by the goroutine that acquired it.
 //
-// Mutex's uncontended fast paths allocate nothing. Contention can allocate a
-// lazily published queue; concurrent losing publishers discard their queues.
-// Waiter nodes and their buffered wake channels are pooled. First use, increased
-// peak contention, and refilling a pool emptied by garbage collection can
-// allocate. Warm paths with sufficient cached nodes allocate nothing provided
-// context methods need no allocation, including an initialized Done channel.
-// RWMutex uses pooled reader and drain waiters as well as its writer Mutex.
-// No method starts a goroutine.
+// Uncontended paths allocate nothing and do not call Done. A contended
+// Mutex may allocate a queue, including losing candidates during publication.
+// Waiter nodes are pooled. Each prepared waiter allocates one fresh buffered
+// channel, even if the wait ends before registration. A writer that queues
+// and then drains readers needs two. Pool misses and context methods such
+// as lazy Done initialization can allocate separately. No method starts a
+// goroutine.
+//
+// A lock may be reused across testing/synctest bubbles in sequence. Goroutines
+// in different bubbles, or inside and outside a bubble, must not contend for
+// the same lock simultaneously.
+//
+// Accounting requires fewer than 1<<28 counted waiters per Mutex (including
+// the RWMutex writer queue), fewer than 1<<32 outstanding claims per guard,
+// and an active plus reserved reader count that fits in an int.
 package ctxsync

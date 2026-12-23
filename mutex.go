@@ -34,15 +34,38 @@ type waiter struct {
 	mode       uint8
 }
 
-var waiterPool = sync.Pool{New: func() any { return &waiter{wake: make(chan struct{}, 1)} }}
+var waiterPool = sync.Pool{New: func() any { return new(waiter) }}
+
+// A wake channel belongs to the synctest bubble that created it. Only the
+// node can be reused by an unrelated caller. Prepare both outside the guard.
+func getWaiter() *waiter {
+	w := waiterPool.Get().(*waiter)
+	w.wake = make(chan struct{}, 1)
+	return w
+}
 
 func putWaiter(w *waiter) {
-	select {
-	case <-w.wake:
-	default:
-	}
-	w.prev, w.next, w.mode = nil, nil, 0
+	*w = waiter{}
 	waiterPool.Put(w)
+}
+
+// isDone is the only cancellation check inside accounting sections.
+func isDone(done <-chan struct{}) bool {
+	select {
+	case <-done:
+		return true
+	default:
+		return false
+	}
+}
+
+// Call only after releasing all reservations, guards and ownership. A
+// context that closes Done before reporting an error still cancels the wait.
+func cancelError(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return context.Canceled
 }
 
 type mutexQueue struct {
@@ -94,12 +117,9 @@ func (q *mutexQueue) remove(w *waiter) {
 // After an old waiter loses, starvation mode hands ownership to the queue
 // head. Plain and context callers share that queue and policy.
 //
-// Fast paths allocate nothing. Contention lazily allocates a queue (concurrent
-// losing publishers discard theirs). Waiter nodes and buffered channels are
-// pooled; first use, higher peak contention, or an empty pool after GC can
-// allocate. With sufficient pooled nodes, waiting and cancellation allocate
-// nothing provided context methods need no allocation (including an initialized
-// Done channel). No operation starts a goroutine.
+// Fast paths allocate nothing. Contention may allocate a lazy queue and
+// pooled waiter nodes. Each prepared waiter gets a fresh buffered channel.
+// The state word supports fewer than 1<<28 counted waiters.
 type Mutex struct {
 	state atomic.Int32
 	queue atomic.Pointer[mutexQueue]
@@ -177,24 +197,19 @@ func (m *Mutex) lockSlow(ctx context.Context) error {
 			return nil
 		}
 	}
+	done := ctx.Done()
+	node := getWaiter()
 	q := m.initQueue()
-	var node *waiter
 	var start time.Time
-	var done <-chan struct{}
-	if ctx != nil {
-		done = ctx.Done()
-	}
+	var cancelled bool
 	if testHookMutexBeforeGuard != nil {
 		testHookMutexBeforeGuard(m)
 	}
 	for {
 		q.guard.Lock()
-		var err error
-		if ctx != nil {
-			err = ctx.Err()
-		}
+		cancelled = cancelled || isDone(done)
 		old := m.state.Load()
-		if node != nil && node.mode == waiterHanded {
+		if node.mode == waiterHanded {
 			// Go 1.26.9 internal/sync/mutex.go, lockSlow lines 160-169.
 			delta := mutexLocked - mutexWaiter
 			if time.Since(start) <= starvationThreshold || old/mutexWaiter == 1 {
@@ -205,16 +220,17 @@ func (m *Mutex) lockSlow(ctx context.Context) error {
 			node.mode = 0
 			q.guard.Unlock()
 			putWaiter(node)
-			if err != nil {
+			if cancelled {
 				m.Unlock()
-				return err
+				return cancelError(ctx)
 			}
 			return nil
 		}
-		if err != nil {
-			if node == nil {
+		if cancelled {
+			if node.mode == 0 {
 				q.guard.Unlock()
-				return err
+				putWaiter(node)
+				return cancelError(ctx)
 			}
 			delta := int32(0)
 			if node.mode == waiterQueued {
@@ -237,11 +253,11 @@ func (m *Mutex) lockSlow(ctx context.Context) error {
 			if handed {
 				runtime.Gosched()
 			}
-			return err
+			return cancelError(ctx)
 		}
 		if old&(mutexLocked|mutexStarving) == 0 {
 			newState := old | mutexLocked
-			if node != nil && node.mode == waiterWoken {
+			if node.mode == waiterWoken {
 				newState &^= mutexWoken
 			}
 			if testHookMutexBeforeCAS != nil {
@@ -251,14 +267,9 @@ func (m *Mutex) lockSlow(ctx context.Context) error {
 			// under the guard could indefinitely exclude another pending caller.
 			if m.state.CompareAndSwap(old, newState) {
 				q.guard.Unlock()
-				if node != nil {
-					putWaiter(node)
-				}
+				putWaiter(node)
 				return nil
 			}
-		}
-		if node == nil {
-			node = waiterPool.Get().(*waiter)
 		}
 		delta := mutexWaiter
 		if node.mode == waiterWoken {
@@ -294,6 +305,7 @@ func (m *Mutex) lockSlow(ctx context.Context) error {
 				testHookMutexWake(m, node)
 			}
 		case <-done:
+			cancelled = true
 		}
 	}
 }

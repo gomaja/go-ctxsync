@@ -497,3 +497,34 @@ func TestQueueFreshProbeSnapshotLossPreservesChangedAccounting(t *testing.T) {
 		t.Fatal("probe CAS must compare the entire snapshot; accounting changes cannot be overwritten even when held remains clear")
 	}
 }
+
+func TestQueueUnregisteredCancellation(t *testing.T) {
+	c := config{Actors: 2, Ops: 1}
+	c.Kinds[0][0] = contextLock
+	s := queueInitial(c)
+	s.Published, s.Bits = 1, waiterUnit
+	s.Queues[1] = waiterQueue{Guard: 1, Order: [4]uint8{2}}
+	s.G[0] = queueActor{PC: qInspect, Pair: 1, Cancelled: true}
+	s.G[1] = queueActor{PC: qWait, Pair: 1, Started: true}
+	for _, e := range queueSuccessors(s, c, correct) {
+		if e.Actor == 0 {
+			want := s
+			queueComplete(&want, 0, c)
+			if e.Next != want {
+				t.Fatalf("unregistered cancellation must finish without advancing another waiter: %+v", e.Next)
+			}
+			return
+		}
+	}
+	t.Fatal("missing cancellation transition")
+}
+
+func TestQueueRejectsHandoffWithDifferentOwner(t *testing.T) {
+	s := queueState{Published: 1, Bits: heldBit + starvingBit + waiterUnit}
+	s.Queues[1].Hand = 1
+	s.G[0] = queueActor{PC: qWait, Pair: 1, Mode: 2}
+	s.G[1] = queueActor{PC: qCritical, Owns: true}
+	if got := queueInvariant(s); got != "P1: handoff overlaps an owner" {
+		t.Fatalf("handoff to a different actor while owned: %q", got)
+	}
+}

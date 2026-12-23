@@ -43,6 +43,9 @@ already-done context fails before acquiring. A nil context panics; a context
 with a nil `Done()` channel behaves like the corresponding plain operation.
 When cancellation races acquisition, either result is possible. A cancelled
 handoff recipient releases or passes ownership before returning an error.
+If a custom context signals `Done` while `Err` still returns nil, a waiter
+that observes the signal returns `context.Canceled`. Context methods run
+outside the accounting guards, before registration or after cleanup.
 
 Mutex Unlock synchronizes before a later successful Lock, LockContext or
 TryLock. RWMutex writer Unlock synchronizes before subsequent successful read
@@ -157,17 +160,18 @@ unconditional liveness for arbitrary Go runtime executions.
 
 ## Allocation
 
-Uncontended Mutex fast paths allocate nothing. A zero-value mutex creates its
-queue lazily on contention and publishes it with CAS. Racing publishers can
-each allocate a candidate; only the winning queue remains installed.
+Uncontended acquisitions allocate nothing and leave `Done` untouched. A Mutex
+creates its queue lazily on contention. Racing publishers can each allocate
+a candidate, and only the winning queue remains installed.
 
-Waiter nodes and their buffered wake channels are pooled. The first use,
-higher peak concurrency, or a refill after garbage collection empties the
-pool can allocate. With enough cached nodes, the waiting and cancellation
-paths reuse them. Allocation-free context waiting also requires context methods
-to need no initialization or allocation, including an already-created Done
-channel. RWMutex uses the same writer queue and pooled reader and
-drain nodes. The package does not allocate a goroutine per waiter.
+Waiter nodes are pooled. Each wait allocates a fresh buffered channel before
+registration, even if the lock becomes available during preparation. A writer
+that queues behind another writer and then drains readers uses two channels.
+Pool misses and lazy initialization of a context's `Done` channel may add
+allocations. No method starts a goroutine.
+
+A lock can be reused across `testing/synctest` bubbles in sequence. Concurrent
+contenders must all be in the same bubble or all outside bubbles.
 
 ## Validation and benchmarks
 
@@ -199,8 +203,8 @@ report the measured ns/op throughput costs.
 
 Measured on Linux/amd64, Go 1.26.9, AMD Ryzen AI Max+ 395, CPUs 8–23.
 Each value is the median of ten one-second samples in ns/op. Mutex operations
-count one acquire/release pair; RW rows count **ten** pairs. All ctxsync
-samples report zero allocations. Standard-library context columns measure
+count one acquire/release pair; RW rows count **ten** pairs. These historical
+samples predate the change to fresh wake channels and report zero allocations. Standard-library context columns measure
 entry-check overhead and cannot cancel a blocked acquisition.
 
 | Operation | Workers | sync | ctxsync | semaphore | retry |

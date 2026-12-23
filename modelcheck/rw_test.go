@@ -134,3 +134,61 @@ func TestRequiredRWContinuousTrafficGate(t *testing.T) {
 		})
 	}
 }
+
+func TestRWWaiterPreparation(t *testing.T) {
+	c := rwConfigurations()[1]
+	step := func(s rwState, actor int) rwState {
+		t.Helper()
+		for _, e := range rwSuccessors(s, c, correct) {
+			if int(e.Actor) == actor && e.Action != cancelAction && e.Action != ageAction {
+				if e.Error != "" {
+					t.Fatal(e.Error)
+				}
+				return e.Next
+			}
+		}
+		t.Fatal("no progress")
+		return s
+	}
+
+	// The writer releases while the reader prepares its waiter.
+	s := rwInitial(c)
+	s.Guard, s.Pending = 1, 2
+	s.G[0].PC = rwReadFirst
+	s.W.Bits = heldBit
+	s.W.G[1] = queueActor{PC: qCritical, Owns: true}
+	s.G[1] = rwActor{PC: rwWriteReleaseTake, Writer: true, Owns: true, Success: true}
+	s = step(step(s, 0), 0)
+	if s.Guard != 0 || s.Queue[0] != 0 || s.G[0].PC != rwReadRetake {
+		t.Fatal("reader registered before preparing its waiter")
+	}
+	for range 4 {
+		s = step(s, 1)
+	}
+	s = step(step(s, 0), 0)
+	if !s.G[0].Owns || s.Readers != 1 || s.Queue[0] != 0 {
+		t.Fatal("reader failed to recheck announcement")
+	}
+
+	// The last reader leaves after announcement but before drain installation.
+	s = rwInitial(c)
+	s.Guard, s.Readers = 2, 1
+	s.G[0] = rwActor{PC: rwReadReleaseTake, Owns: true, Success: true}
+	s.W.Bits = heldBit
+	s.W.G[1] = queueActor{PC: qCritical, Owns: true}
+	s.G[1] = rwActor{PC: rwWriteInspect, Writer: true}
+	s = step(step(s, 1), 1)
+	if s.Pending != 2 || s.Guard != 0 || s.G[1].DrainSet || s.G[1].PC != rwWriteRetake {
+		t.Fatal("writer failed to announce before preparing its waiter")
+	}
+	for range 3 {
+		s = step(s, 0)
+	}
+	if s.G[1].Drain || s.Guard != 0 {
+		t.Fatal("last reader signalled an uninstalled drain")
+	}
+	s = step(step(s, 1), 1)
+	if !s.G[1].Owns || s.G[1].DrainSet {
+		t.Fatal("writer failed to recheck reader count")
+	}
+}

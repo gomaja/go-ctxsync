@@ -43,7 +43,7 @@ jobs:
       - run: go build ./...
       - run: go test ./... -count=1
       - run: go test -race ./... -count=1
-      - run: go test ./... -count=10 -run 'TestMutexMixedCancellationStress|TestRWMixedCancellationStress|TestRWMutexExclusionAndOrdering'
+      - run: go test -race ./... -count=10 -run 'TestMutexMixedCancellationStress|TestRWMixedCancellationStress|TestRWMutexExclusionAndOrdering'
 
   vet:
     runs-on: ubuntu-latest

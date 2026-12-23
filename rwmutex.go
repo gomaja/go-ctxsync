@@ -21,11 +21,9 @@ const readerGranted uint8 = 4
 // same Mutex fairness policy, and each released reader batch reserves its
 // counts before another writer may announce itself.
 //
-// Operations start no goroutines. Reader wait and writer drain nodes use the
-// same pool as Mutex; first use, higher peak contention or an empty pool after
-// GC may allocate. With sufficient warmed nodes, all paths allocate nothing
-// provided context methods need no allocation, including an initialized Done
-// channel.
+// Fast paths allocate nothing. Reader and writer waits use pooled nodes
+// with fresh wake channels. A writer that queues and then waits for readers
+// needs two channels. Active and reserved readers must fit in an int.
 type RWMutex struct {
 	w                 Mutex
 	guard             ticketGuard
@@ -37,7 +35,7 @@ type RWMutex struct {
 // Lock waits until rw is held for writing.
 func (rw *RWMutex) Lock() {
 	rw.w.Lock()
-	_ = rw.waitWriter(context.Background())
+	_ = rw.waitWriter(context.Background(), nil)
 }
 
 // LockContext waits for write ownership or cancellation. Nil means ownership;
@@ -48,10 +46,19 @@ func (rw *RWMutex) LockContext(ctx context.Context) error {
 	if ctx == nil {
 		panic("ctxsync: nil context")
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if rw.TryLock() {
+		return nil
+	}
+	// Capture Done before acquiring writer serialization. A context
+	// method may block or panic, even when only readers are active.
+	done := ctx.Done()
 	if err := rw.w.LockContext(ctx); err != nil {
 		return err
 	}
-	return rw.waitWriter(ctx)
+	return rw.waitWriter(ctx, done)
 }
 
 // TryLock reports whether rw was acquired for writing. Failure holds nothing.
@@ -76,12 +83,12 @@ func (rw *RWMutex) TryLock() bool {
 var testHookRWReaderWake func(*RWMutex, *waiter)
 var testHookRWWriterWake func(*RWMutex)
 
-func (rw *RWMutex) waitWriter(ctx context.Context) error {
+func (rw *RWMutex) waitWriter(ctx context.Context, done <-chan struct{}) error {
 	rw.guard.Lock()
-	if err := ctx.Err(); err != nil {
+	if isDone(done) {
 		rw.guard.Unlock()
 		rw.w.Unlock()
-		return err
+		return cancelError(ctx)
 	}
 	// sync/rwmutex.go, Go 1.26.9 Lock: serialize writers, announce the
 	// pending writer, then drain readers active before that announcement.
@@ -91,25 +98,34 @@ func (rw *RWMutex) waitWriter(ctx context.Context) error {
 		rw.guard.Unlock()
 		return nil
 	}
-	node := waiterPool.Get().(*waiter)
-	rw.drain = node
 	rw.guard.Unlock()
-	select {
-	case <-node.wake:
-		if testHookRWWriterWake != nil {
-			testHookRWWriterWake(rw)
-		}
-	case <-ctx.Done():
-	}
+
+	node := getWaiter()
 	rw.guard.Lock()
-	rw.drain = nil
-	if err := ctx.Err(); err != nil {
+	// The last reader can leave before the drain is installed.
+	cancelled := isDone(done)
+	if !cancelled && rw.readers != 0 {
+		rw.drain = node
+		rw.guard.Unlock()
+		select {
+		case <-node.wake:
+			if testHookRWWriterWake != nil {
+				testHookRWWriterWake(rw)
+			}
+		case <-done:
+			cancelled = true
+		}
+		rw.guard.Lock()
+		rw.drain = nil
+		cancelled = cancelled || isDone(done)
+	}
+	if cancelled {
 		rw.pending = false
 		rw.grantReadersLocked()
 		rw.guard.Unlock()
 		putWaiter(node)
 		rw.w.Unlock()
-		return err
+		return cancelError(ctx)
 	}
 	rw.writer = true
 	rw.guard.Unlock()
@@ -167,16 +183,27 @@ func (rw *RWMutex) TryRLock() bool {
 
 func (rw *RWMutex) readLock(ctx context.Context) error {
 	rw.guard.Lock()
-	if err := ctx.Err(); err != nil {
-		rw.guard.Unlock()
-		return err
-	}
 	if !rw.pending {
 		rw.readers++
 		rw.guard.Unlock()
 		return nil
 	}
-	node := waiterPool.Get().(*waiter)
+	rw.guard.Unlock()
+
+	done := ctx.Done()
+	node := getWaiter()
+	rw.guard.Lock()
+	if isDone(done) {
+		rw.guard.Unlock()
+		putWaiter(node)
+		return cancelError(ctx)
+	}
+	if !rw.pending {
+		rw.readers++
+		rw.guard.Unlock()
+		putWaiter(node)
+		return nil
+	}
 	node.mode = waiterQueued
 	node.prev = rw.tail
 	if rw.tail != nil {
@@ -186,16 +213,18 @@ func (rw *RWMutex) readLock(ctx context.Context) error {
 	}
 	rw.tail = node
 	rw.guard.Unlock()
+	var cancelled bool
 	select {
 	case <-node.wake:
 		if testHookRWReaderWake != nil {
 			testHookRWReaderWake(rw, node)
 		}
-	case <-ctx.Done():
+	case <-done:
+		cancelled = true
 	}
 	rw.guard.Lock()
-	err := ctx.Err()
-	if err != nil {
+	cancelled = cancelled || isDone(done)
+	if cancelled {
 		if node.mode == readerGranted {
 			rw.releaseReaderLocked()
 		} else {
@@ -204,7 +233,10 @@ func (rw *RWMutex) readLock(ctx context.Context) error {
 	}
 	rw.guard.Unlock()
 	putWaiter(node)
-	return err
+	if cancelled {
+		return cancelError(ctx)
+	}
+	return nil
 }
 
 func (rw *RWMutex) removeReaderLocked(node *waiter) {

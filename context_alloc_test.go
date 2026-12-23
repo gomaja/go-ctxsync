@@ -99,9 +99,9 @@ func TestContextDoneInitializationAllocations(t *testing.T) {
 						iteration++
 					})
 					t.Logf("total allocations across 100 contended calls = %d", allocs)
-					want := uint64(100)
+					want := uint64(200)
 					if warmDone {
-						want = 0
+						want = 100
 					}
 					if allocs != want {
 						t.Fatalf("got %d total allocations, want %d", allocs, want)
@@ -109,5 +109,71 @@ func TestContextDoneInitializationAllocations(t *testing.T) {
 				})
 			}
 		}
+	}
+}
+
+func TestUnusedContextFastPaths(t *testing.T) {
+	var m Mutex
+	var rw RWMutex
+	for _, p := range lockPaths(&m, &rw) {
+		if p.name == "drain" { // Same uncontended writer method.
+			continue
+		}
+		t.Run(p.name, func(t *testing.T) {
+			doneCalls := 0
+			contexts := make([]observedContext, 100+allocationWarmup)
+			for i := range contexts {
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				contexts[i] = observedContext{ctx, func(method string) {
+					if method == "Done" {
+						doneCalls++
+					}
+				}}
+			}
+			i := 0
+			allocs := allocationTotal(t, 100, func() {
+				if err := p.acquire(&contexts[i]); err != nil {
+					panic(err)
+				}
+				p.unlock()
+				i++
+			})
+			if allocs != 0 || doneCalls != 0 {
+				t.Fatalf("unused contexts: %d allocations, %d Done calls", allocs, doneCalls)
+			}
+		})
+	}
+}
+
+func TestWriterQueueAndDrainAllocations(t *testing.T) {
+	skipRacePoolAllocations(t)
+	var rw RWMutex
+	jobs, done := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+		for range jobs {
+			if err := rw.LockContext(context.Background()); err != nil {
+				panic(err)
+			}
+			rw.Unlock()
+			done <- struct{}{}
+		}
+	}()
+	defer func() { close(jobs); <-done }()
+	allocs := allocationTotal(t, 100, func() {
+		rw.RLock()
+		// Hold writer serialization until the caller queues, then keep
+		// the read lock until it has installed its drain waiter.
+		rw.w.Lock()
+		jobs <- struct{}{}
+		waitMutexWaiters(t, &rw.w, 1)
+		rw.w.Unlock()
+		waitRWPending(t, &rw, 0)
+		rw.RUnlock()
+		<-done
+	})
+	if allocs != 200 {
+		t.Fatalf("writer queue and drain: %d allocations, want 200", allocs)
 	}
 }

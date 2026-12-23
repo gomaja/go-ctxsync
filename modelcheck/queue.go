@@ -182,7 +182,7 @@ func queueInvariant(s queueState) string {
 		return "P1: negative state"
 	}
 	for _, q := range s.Queues {
-		if q.Hand != 0 && s.G[q.Hand-1].Owns {
+		if q.Hand != 0 && owners != 0 {
 			return "P1: handoff overlaps an owner"
 		}
 		var ids uint8
@@ -405,6 +405,12 @@ func queueSuccessors(s queueState, c config, v variant) []queueEdge {
 						}
 						break
 					}
+				}
+				// Mode zero also represents a queued waiter. Only an actor
+				// absent from the queue has no wake obligation to settle.
+				if g.Mode == 0 && p.New == 0 {
+					queueComplete(&n, i, c)
+					break
 				}
 				if (p.Old+p.New)/waiterUnit == 0 && p.Old&starvingBit != 0 {
 					p.New -= starvingBit
