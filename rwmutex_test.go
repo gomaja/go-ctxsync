@@ -62,7 +62,8 @@ func waitRWPending(t *testing.T, rw *RWMutex, queuedReaders int) {
 	until := time.Now().Add(3 * time.Second)
 	for time.Now().Before(until) {
 		rw.guard.Lock()
-		pending := rw.pending
+		// An announcement alone can precede installation of the drain.
+		pending := rw.pending && (rw.writer || rw.drain != nil)
 		n := 0
 		for p := rw.head; p != nil; p = p.next {
 			n++
@@ -84,7 +85,14 @@ func TestRWCancelledWriterReleasesReaders(t *testing.T) {
 	reader := make(chan struct{})
 	go func() { writer <- rw.LockContext(ctx) }()
 	waitRWPending(t, &rw, 0)
-	go func() { rw.RLock(); close(reader); rw.RUnlock() }()
+	go func() {
+		rw.RLock()
+		if rw.TryLock() {
+			panic("writer acquired during reader ownership")
+		}
+		rw.RUnlock()
+		close(reader)
+	}()
 	waitRWPending(t, &rw, 1)
 	cancel()
 	select {

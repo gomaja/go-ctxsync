@@ -175,9 +175,11 @@ func notify(wake chan struct{}) {
 	}
 }
 
-func retryAcquire(ctx context.Context, try func() bool, wake <-chan struct{}) error {
+func retryAcquire(ctx context.Context, try func() bool, wake chan struct{}) error {
 	for {
 		if err := ctx.Err(); err != nil {
+			// Cancellation may have raced a wake needed by the next waiter.
+			notify(wake)
 			return err
 		}
 		if try() {
@@ -653,5 +655,29 @@ func TestSerializedRetryCompletesAfterTransientWriter(t *testing.T) {
 	}
 	if reader.Load() || internalWriter.Load() || aCalls.Load() < 2 || bCalls.Load() != 2 {
 		t.Fatal("both retry callers must acquire and release the synthetic lock")
+	}
+}
+
+type cancelAfterWake struct {
+	context.Context
+	wake   chan struct{}
+	cancel context.CancelFunc
+}
+
+func (c cancelAfterWake) Err() error {
+	if len(c.wake) == 0 {
+		c.cancel()
+	}
+	return c.Context.Err()
+}
+
+func TestRetryForwardsConsumedWakeOnCancellation(t *testing.T) {
+	wake := make(chan struct{}, 1)
+	notify(wake)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	err := retryAcquire(cancelAfterWake{ctx, wake, cancel}, func() bool { return false }, wake)
+	if !errors.Is(err, context.Canceled) || len(wake) != 1 {
+		t.Fatalf("cancelled retry returned %v with %d notifications", err, len(wake))
 	}
 }

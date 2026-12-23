@@ -83,6 +83,12 @@ the writer Mutex. A granted reader cancelled before returning removes exactly
 one reservation. Reserving a batch before writer-Mutex release prevents a
 succeeding writer from overtaking readers whose signals are not yet consumed.
 
+A reader that encounters a pending writer releases the guard to prepare its
+waiter and rechecks cancellation and the announcement on return. A writer
+announces before releasing the guard to prepare a drain waiter. The last
+reader signals only an installed drain. If it leaves during preparation, the
+writer observes zero readers on its second inspection.
+
 ## Properties and finite scope
 
 Mutex bounded schedules cover 2x2, 3x1, 3x2 and 4x1 actors/operations, each with

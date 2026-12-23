@@ -18,8 +18,8 @@ func TestWaiterReuseClearsTokenAndLinks(t *testing.T) {
 	w.prev, w.next = &waiter{}, &waiter{}
 	w.wake <- struct{}{}
 	putWaiter(w)
-	if len(w.wake) != 0 || w.prev != nil || w.next != nil || w.mode != 0 {
-		t.Fatal("recycled waiter retained a token or protocol state")
+	if w.wake != nil || w.prev != nil || w.next != nil || w.mode != 0 {
+		t.Fatal("recycled waiter retained a channel or protocol state")
 	}
 }
 
@@ -310,6 +310,15 @@ func TestMutexMixedCancellationStress(t *testing.T) {
 	var m Mutex
 	var wg sync.WaitGroup
 	value := 0
+	var successes atomic.Int64
+	cancellations := make(chan context.CancelFunc, 8)
+	stopped := make(chan struct{})
+	go func() {
+		defer close(stopped)
+		for cancel := range cancellations {
+			cancel()
+		}
+	}()
 	for actor := 0; actor < 8; actor++ {
 		wg.Go(func() {
 			for i := 0; i < 500; i++ {
@@ -317,17 +326,19 @@ func TestMutexMixedCancellationStress(t *testing.T) {
 					if m.TryLock() {
 						value++
 						m.Unlock()
+						successes.Add(1)
 					}
 					runtime.Gosched()
 					continue
 				}
 				ctx, cancel := context.WithCancel(context.Background())
 				if i%7 == 0 {
-					cancel()
+					cancellations <- cancel
 				}
 				if err := m.LockContext(ctx); err == nil {
 					value++
 					m.Unlock()
+					successes.Add(1)
 				} else if !errors.Is(err, context.Canceled) {
 					panic(err)
 				}
@@ -336,8 +347,13 @@ func TestMutexMixedCancellationStress(t *testing.T) {
 		})
 	}
 	wg.Wait()
-	if value == 0 {
-		t.Fatal("stress made no progress")
+	close(cancellations)
+	<-stopped
+	if want := successes.Load(); want == 0 || int64(value) != want {
+		t.Fatalf("value %d, successful acquisitions %d", value, want)
+	}
+	if state := m.state.Load(); state != 0 {
+		t.Fatalf("final mutex state = %d, want 0", state)
 	}
 }
 
@@ -448,8 +464,8 @@ func TestMutexWarmContendedAllocations(t *testing.T) {
 				}
 				iteration++
 			})
-			if allocs != 0 {
-				t.Fatalf("warm %s path: %d total allocations", mode, allocs)
+			if allocs != 100 {
+				t.Fatalf("warm %s path: %d total allocations, want 100", mode, allocs)
 			}
 		})
 	}

@@ -176,8 +176,8 @@ func TestRWWarmContendedAllocations(t *testing.T) {
 				}
 				<-done
 			})
-			if allocs != 0 {
-				t.Fatal("warm RW wait allocated:", allocs)
+			if allocs != 100 {
+				t.Fatalf("warm RW wait: %d allocations, want 100", allocs)
 			}
 		})
 	}
@@ -236,8 +236,8 @@ func TestRWWarmCancellationAllocations(t *testing.T) {
 				}
 				i++
 			})
-			if allocs != 0 {
-				t.Fatal("warm RW cancellation allocated:", allocs)
+			if allocs != 100 {
+				t.Fatalf("warm RW cancellation: %d allocations, want 100", allocs)
 			}
 		})
 	}

@@ -33,6 +33,8 @@ type rwPhase uint8
 const (
 	rwEntry rwPhase = iota
 	rwReadTake
+	rwReadFirst
+	rwReadRetake
 	rwReadInspect
 	rwReadWait
 	rwReadReleaseTake
@@ -40,6 +42,7 @@ const (
 	rwDrainSignal
 	rwMutexAcquire
 	rwWriteTake
+	rwWriteRetake
 	rwWriteInspect
 	rwWriteWait
 	rwWriteReleaseTake
@@ -52,14 +55,14 @@ const (
 	rwDone
 )
 
-var rwPhaseNames = [...]string{"entry", "reader-guard", "reader-inspect", "reader-wait", "reader-release-guard", "reader-release", "drain-send", "writer-mutex", "writer-guard", "writer-inspect", "writer-drain-wait", "writer-release-guard", "writer-release", "reader-grant", "reader-send", "guard-release", "writer-mutex-release", "critical", "done"}
+var rwPhaseNames = [...]string{"entry", "reader-guard", "reader-first-check", "reader-retake", "reader-inspect", "reader-wait", "reader-release-guard", "reader-release", "drain-send", "writer-mutex", "writer-guard", "writer-retake", "writer-inspect", "writer-drain-wait", "writer-release-guard", "writer-release", "reader-grant", "reader-send", "guard-release", "writer-mutex-release", "critical", "done"}
 
 func (p rwPhase) String() string { return rwPhaseNames[p] }
 
 type rwActor struct {
-	PC, Next                                                                rwPhase
-	Op, Target                                                              uint8
-	Owns, Writer, Cancelled, Started, Aged, Signal, Granted, Drain, Success bool
+	PC, Next                                                                          rwPhase
+	Op, Target                                                                        uint8
+	Owns, Writer, Cancelled, Started, Aged, Signal, Granted, DrainSet, Drain, Success bool
 }
 
 // Readers counts both active reader owners and granted reservations. Reserving
@@ -213,7 +216,7 @@ func rwIdle(s rwState) bool {
 		return false
 	}
 	for _, g := range s.G {
-		if g.Signal || g.Drain || g.Granted || g.Owns {
+		if g.Signal || g.DrainSet || g.Drain || g.Granted || g.Owns {
 			return false
 		}
 	}
@@ -317,7 +320,7 @@ func rwSuccessors(s rwState, c rwConfig, v variant) []rwEdge {
 			} else {
 				p.PC = rwReadTake
 			}
-		case rwReadTake, rwReadReleaseTake, rwWriteTake, rwWriteReleaseTake:
+		case rwReadTake, rwReadRetake, rwReadReleaseTake, rwWriteTake, rwWriteRetake, rwWriteReleaseTake:
 			if n.Guard != 0 {
 				if k.try() && !g.Success {
 					if g.Writer {
@@ -333,17 +336,21 @@ func rwSuccessors(s rwState, c rwConfig, v variant) []rwEdge {
 				n.Guard = id
 				switch g.PC {
 				case rwReadTake:
+					p.PC = rwReadFirst
+				case rwReadRetake:
 					p.PC = rwReadInspect
 				case rwReadReleaseTake:
 					p.PC = rwReadRelease
-				case rwWriteTake:
+				case rwWriteTake, rwWriteRetake:
 					p.PC = rwWriteInspect
 				case rwWriteReleaseTake:
 					p.PC = rwWriteRelease
 				}
 			}
-		case rwReadInspect:
-			if g.Cancelled {
+		case rwReadFirst, rwReadInspect:
+			// Only the retake can observe Done. A first inspection with no
+			// pending writer may acquire after the entry check.
+			if g.PC == rwReadInspect && g.Cancelled {
 				if g.Granted {
 					if v != rwUndoReader {
 						n.Readers--
@@ -354,7 +361,7 @@ func rwSuccessors(s rwState, c rwConfig, v variant) []rwEdge {
 					cover = rwCoverCancelReader
 				}
 				p.Signal = false
-				if g.Granted && n.Readers == 0 && n.Pending != 0 {
+				if g.Granted && n.Readers == 0 && n.Pending != 0 && n.G[n.Pending-1].DrainSet {
 					p.Target, p.PC, p.Next = n.Pending, rwDrainSignal, rwDone
 				} else {
 					release(rwDone)
@@ -372,6 +379,9 @@ func rwSuccessors(s rwState, c rwConfig, v variant) []rwEdge {
 				release(rwCritical)
 			} else if k.try() {
 				release(rwDone)
+			} else if g.PC == rwReadFirst {
+				// Capture Done and prepare a waiter outside the guard.
+				release(rwReadRetake)
 			} else {
 				n.queueReader(id)
 				p.Started = true
@@ -383,12 +393,12 @@ func rwSuccessors(s rwState, c rwConfig, v variant) []rwEdge {
 				continue
 			}
 			p.Signal = false
-			p.PC = rwReadTake
+			p.PC = rwReadRetake
 			a = selectAction
 		case rwReadRelease:
 			n.Readers--
 			p.Owns = false
-			if n.Readers == 0 && n.Pending != 0 {
+			if n.Readers == 0 && n.Pending != 0 && n.G[n.Pending-1].DrainSet {
 				p.Target, p.PC, p.Next = n.Pending, rwDrainSignal, rwDone
 			} else {
 				release(rwDone)
@@ -402,6 +412,7 @@ func rwSuccessors(s rwState, c rwConfig, v variant) []rwEdge {
 			release(rwDone)
 			a, cover = sendAction, rwCoverDrainSignal
 		case rwWriteInspect:
+			p.DrainSet = false
 			if g.Cancelled {
 				if n.Pending == id {
 					cover = rwCoverCancelWriter
@@ -418,8 +429,12 @@ func rwSuccessors(s rwState, c rwConfig, v variant) []rwEdge {
 					p.Drain = false
 					release(rwCritical)
 					cover = rwCoverWriterAcquire
+				} else if s.Pending == 0 {
+					// Announce before preparing the drain waiter. The last
+					// reader can leave without signalling during this gap.
+					release(rwWriteRetake)
 				} else {
-					p.Started = true
+					p.Started, p.DrainSet = true, true
 					release(rwWriteWait)
 					cover = rwCoverWriterDrain
 				}
