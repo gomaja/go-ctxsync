@@ -160,17 +160,32 @@ func TestWriterQueueAndDrainAllocations(t *testing.T) {
 			done <- struct{}{}
 		}
 	}()
-	defer func() { close(jobs); <-done }()
+	var readHeld, writeHeld bool
+	defer func() {
+		if writeHeld {
+			rw.w.Unlock()
+		}
+		if readHeld {
+			rw.RUnlock()
+		}
+		close(jobs)
+		for range done {
+		}
+	}()
 	allocs := allocationTotal(t, 100, func() {
 		rw.RLock()
+		readHeld = true
 		// Hold writer serialization until the caller queues, then keep
 		// the read lock until it has installed its drain waiter.
 		rw.w.Lock()
+		writeHeld = true
 		jobs <- struct{}{}
 		waitMutexWaiters(t, &rw.w, 1)
 		rw.w.Unlock()
+		writeHeld = false
 		waitRWPending(t, &rw, 0)
 		rw.RUnlock()
+		readHeld = false
 		<-done
 	})
 	if allocs != 200 {

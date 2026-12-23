@@ -160,9 +160,10 @@ unconditional liveness for arbitrary Go runtime executions.
 
 ## Allocation
 
-Uncontended acquisitions allocate nothing and leave `Done` untouched. A Mutex
-creates its queue lazily on contention. Racing publishers can each allocate
-a candidate, and only the winning queue remains installed.
+Uncontended lock paths allocate no package state and leave `Done` untouched;
+custom context methods may allocate. A Mutex creates its queue lazily on
+contention. Racing publishers can each allocate a candidate, and only the
+winning queue remains installed.
 
 Waiter nodes are pooled. Each wait allocates a fresh buffered channel before
 registration, even if the lock becomes available during preparation. A writer
